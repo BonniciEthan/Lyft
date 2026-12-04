@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from 'react';
 import { Collapse } from './ui/Collapse.jsx';
 import { computeRanks, getMuscleTarget, MUSCLES, rankHistory } from '../lib/rankingEngine.js';
-import { formatWeight, fromKg, hasBodyweight, normalizeProfile, parseWeightInput, roundForUnit, setBodyweight, setSex, setUnit } from '../lib/lifterProfileStore.js';
+import { bodyweightValue, formatBodyweight, formatWeight, hasBodyweight, normalizeProfile, parseWeightInput, setBodyweight, setSex, setUnit } from '../lib/lifterProfileStore.js';
 import { formatSet, targetOptions, tierInk } from '../lib/rankFormat.js';
 import { MetricReadout } from './ui/MetricReadout.jsx';
 import { formatShortDate, todayKey } from '../lib/dates.js';
@@ -33,14 +33,14 @@ const VIEWS = [
 /* ------------------------------------------------------------------ */
 
 function BodyweightInput({ profile, onCommit, autoFocus = false }) {
-  const shown = profile.bodyweight ? String(roundForUnit(fromKg(profile.bodyweight, profile.unit), profile.unit)) : '';
+  const shown = bodyweightValue(profile.bodyweight, profile.unit);
   const [draft, setDraft] = useState(shown);
   const [focused, setFocused] = useState(false);
   const value = focused ? draft : shown;
   const commit = () => {
     setFocused(false);
     const kg = parseWeightInput(draft, profile.unit);
-    if (kg && Math.abs(kg - (profile.bodyweight || 0)) > 0.01) onCommit(kg);
+    if (kg && Math.abs(kg - (profile.bodyweight || 0)) >= 0.05) onCommit(kg);
   };
   return (
     <label className="bw-input">
@@ -74,7 +74,7 @@ function ProfileBar({ profile, onChange }) {
       <button type="button" className="profile-summary" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
         <span className="profile-title">Lifter Profile</span>
         <span className="profile-chips tabular">
-          <span>{formatWeight(profile.bodyweight, profile.unit)}</span>
+          <span>{formatBodyweight(profile.bodyweight, profile.unit)}</span>
           <span>{profile.sex === 'female' ? 'Female' : 'Male'}</span>
           <span>{profile.unit.toUpperCase()}</span>
         </span>

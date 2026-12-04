@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  EXERCISE_LIBRARY,
   PATTERNS,
   TIERS,
   anchorsFor,
@@ -21,10 +22,13 @@ import {
   scoreToRatio,
   simulateSet,
   repsToReach,
+  searchLibrary,
+  solveTarget,
 } from '../src/lib/rankingEngine.js';
 import {
   bodyweightOn,
   ceilToPlate,
+  formatBodyweight,
   formatWeight,
   normalizeProfile,
   parseWeightInput,
@@ -138,6 +142,64 @@ test('Every seed exercise maps to a sensible muscle', () => {
     assert.equal(c.patternId, pattern, name);
     assert.equal(c.muscle, muscle, name);
   }
+});
+
+test('Names that used to land on the wrong movement', () => {
+  const expect = {
+    'Incline Hammer Curl': ['hammer_curl', 'biceps'],
+    'Seated Hammer Curl': ['hammer_curl', 'biceps'],
+    'Incline Dumbbell Curl': ['db_curl', 'biceps'],
+    'Seated Wrist Curl': ['wrist_curl', 'biceps'],
+    'Forearm (Wrist) Curl': ['wrist_curl', 'biceps'],
+    'Seated Dumbbell Shoulder Press': ['db_shoulder_press', 'shoulders'],
+    'Dumbbell Overhead Press': ['db_shoulder_press', 'shoulders'],
+    'Iso-Lateral High Row': ['machine_row', 'back'],
+    'Iso-Lateral Front Lat Pulldown': ['lat_pulldown', 'back'],
+    'Straight Arm Pulldown': ['pullover', 'back'],
+    'Seated Leg Curl': ['leg_curl', 'hamstrings'],
+    'Lying Curl': ['leg_curl', 'hamstrings'],
+    'Walking Lunge': ['lunge', 'quads'],
+  };
+  for (const [name, [pattern, muscle]] of Object.entries(expect)) {
+    const c = classifyExercise(name);
+    assert.equal(c.patternId, pattern, name);
+    assert.equal(c.muscle, muscle, name);
+  }
+  assert.ok(classifyExercise('Walking').excluded);
+  assert.ok(classifyExercise('Running').excluded);
+});
+
+test('Single-arm versions of two-sided movements score double the weight typed', () => {
+  assert.equal(classifyExercise('Single Arm Lat Pulldown').sides, 2);
+  assert.equal(classifyExercise('One-Arm Cable Row').patternId, 'cable_row');
+  assert.equal(classifyExercise('One-Arm Cable Row').sides, 2);
+  assert.equal(classifyExercise('Single Leg Press').sides, 2);
+  // Per-hand patterns and plain names are unchanged.
+  assert.equal(classifyExercise('Single Arm Dumbbell Row').patternId, 'db_row');
+  assert.equal(classifyExercise('One Arm Row').patternId, 'db_row');
+  assert.equal(classifyExercise('Single Arm Dumbbell Row').sides, 1);
+  assert.equal(classifyExercise('Lat Pulldown').sides, 1);
+
+  const one = scoreSet({ weight: 30, reps: 8 }, classifyExercise('Single Arm Lat Pulldown'), 80, 'male');
+  const two = scoreSet({ weight: 60, reps: 8 }, classifyExercise('Lat Pulldown'), 80, 'male');
+  close(one.score, two.score);
+  close(one.e1rm, two.e1rm / 2); // shown e1RM stays per arm
+  // The solver answers in per-arm weight.
+  const cls = classifyExercise('Single Arm Lat Pulldown');
+  const target = solveTarget(cls, { weightKg: 30, reps: 8 }, one.score + 50, male80);
+  assert.ok(target.moreWeight.weight > 30 && target.moreWeight.weight < 40, String(target.moreWeight.weight));
+});
+
+test('Library: every name ranks as the movement it is listed under, no duplicates', () => {
+  const seen = new Set();
+  for (const e of EXERCISE_LIBRARY) {
+    assert.equal(classifyExercise(e.name).patternId, e.patternId, e.name);
+    assert.ok(!seen.has(e.name.toLowerCase()), `duplicate ${e.name}`);
+    seen.add(e.name.toLowerCase());
+  }
+  assert.ok(EXERCISE_LIBRARY.length > 150);
+  assert.ok(searchLibrary('single arm').length >= 10);
+  assert.ok(searchLibrary('hammer', 'biceps').some((e) => e.name === 'Incline Hammer Curl'));
 });
 
 test('Unknown exercises fall back to keyword or category muscle', () => {
@@ -415,6 +477,14 @@ test('Profile normalisation and bodyweight logging', () => {
   q = setBodyweight(q, 81, '2026-03-01');
   assert.deepEqual(q.bodyweightHistory.map((h) => h.date), ['2026-01-01', '2026-03-01']);
   assert.equal(q.bodyweight, 81);
+
+  // Bodyweight is kept to 0.1 kg; display follows the unit.
+  const r = setBodyweight(p, 74.36, '2026-04-01');
+  assert.equal(r.bodyweight, 74.4);
+  assert.equal(normalizeProfile({ bodyweight: 80.04 }).bodyweight, 80);
+  assert.equal(formatBodyweight(74.4, 'kg'), '74.4 kg');
+  assert.equal(formatBodyweight(toKg(165, 'lbs'), 'lbs'), '165 lbs');
+  assert.equal(formatBodyweight(null, 'kg'), '–');
 });
 
 test('simulateSet previews without touching state', () => {

@@ -1,10 +1,13 @@
 /**
- * Importing workout history from a CSV export (built for the Lift Up app, tolerant of
+ * Importing workout history from a CSV export (built for the Lift Off app, tolerant of
  * other gym trackers that export one row per set).
  *
  * Only what Lyft can store is kept: date, routine name, exercise, set order, weight, reps
  * and reps in reserve. Everything else (RPE, rest time, distance, notes, bodyweight, ...)
  * is ignored. Warm-up sets, cardio rows and rows without reps are skipped and counted.
+ *
+ * Lift Off exports every weight in pounds, whatever unit the lifter uses in the app, and
+ * its header doesn't say so; set weights are converted to kg and rounded to 0.5 kg.
  *
  * Pure module (no React, no browser globals) so it can be unit tested with node:test.
  */
@@ -12,6 +15,8 @@
 import { allExercises } from './history.js';
 import { toKg } from './lifterProfileStore.js';
 import { uid } from './storage.js';
+import { scheduledFor } from './splitDays.js';
+import { inferSplit, sessionLabel, splitIsUnset } from './splitInference.js';
 
 const MAX_BYTES = 20 * 1024 * 1024;
 
@@ -106,7 +111,16 @@ const COLUMNS = {
   unit: ['unit', 'units', 'weightunit', 'weightunits', 'unitofmeasure'],
   rir: ['rir', 'repsinreserve'],
   setType: ['settype', 'type', 'setkind', 'warmup', 'iswarmup', 'warmupset'],
+  duration: ['duration', 'workoutduration'],
 };
+
+/** Lift Off's export header (its Weight column is pounds, unlabelled). */
+const LIFT_OFF_HEADER = ['date', 'duration', 'workoutname', 'exercisename', 'setorder', 'weight', 'reps', 'distance', 'seconds', 'rpe', 'notes'];
+
+/** True for a Lift Off export: its exact columns, with no unit column. */
+export function isLiftOffHeader(keys) {
+  return LIFT_OFF_HEADER.every((k) => keys.includes(k)) && !keys.some((k) => COLUMNS.unit.includes(k));
+}
 
 const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
 
@@ -226,7 +240,8 @@ const isWarmup = (raw) => {
 
 const cleanName = (s) => String(s || '').trim().replace(/\s+/g, ' ');
 const nameKey = (s) => cleanName(s).toLowerCase();
-const round4 = (n) => Math.round(n * 10000) / 10000;
+/** Imported set weights are kept to the nearest 0.5 kg. */
+export const roundSetKg = (kg) => Math.round(kg * 2) / 2;
 
 /* ------------------------------------------------------------------ */
 /* CSV → sessions                                                       */
@@ -235,13 +250,19 @@ const round4 = (n) => Math.round(n * 10000) / 10000;
 /**
  * Reads a CSV export into workout sessions, one per date, oldest first:
  *   { sessions: [{ date, workoutName, exercises: [{ name, sets: [{ weight(kg), reps, spotted, rir? }] }] }],
- *     setCount, skipped: { warmup, noReps, badDate, noExercise }, skippedTotal }
+ *     setCount, skipped: { warmup, noReps, badDate, noExercise }, skippedTotal,
+ *     duplicates: { workouts, sets }, source: 'liftoff' | 'csv' }
  * Throws CsvImportError with a user-facing message when the file can't be used.
  *
- * `unit` is the weight unit assumed when neither a unit column, a header like
- * "Weight (lbs)" nor the value itself says which one it is. Dates like 03/04/2025 are
- * read day-first unless the column proves otherwise (a value over 12 in either place),
- * or `preferDayFirst` is false; `dayFirst` forces one reading.
+ * Weights: a unit in the value, a unit column or a header like "Weight (lbs)" decides;
+ * a Lift Off export is pounds; otherwise `unit` is assumed. Weights are stored in kg,
+ * rounded to 0.5 kg. Dates like 03/04/2025 are read day-first unless the column proves
+ * otherwise (a value over 12 in either place), or `preferDayFirst` is false; `dayFirst`
+ * forces one reading.
+ *
+ * When the export has a Duration column, its Date is each workout's start time. Then a
+ * workout whose every set also appears in another workout that day (logged twice, or an
+ * abandoned start) is left out and counted in `duplicates`.
  */
 export function parseLiftCsv(text, { unit = 'kg', dayFirst, preferDayFirst = true } = {}) {
   if (typeof text !== 'string' || !text.trim()) throw new CsvImportError('That file is empty.');
@@ -249,7 +270,7 @@ export function parseLiftCsv(text, { unit = 'kg', dayFirst, preferDayFirst = tru
   if (text.includes('\u0000')) throw new CsvImportError("That file isn't a CSV export (it looks like a binary file).");
   const head = text.replace(/^﻿/, '').trimStart();
   if (head.startsWith('{') || head.startsWith('[')) {
-    throw new CsvImportError('That looks like a JSON file. Use "Import backup" for Lyft backups, or export a CSV from Lift Up.');
+    throw new CsvImportError('That looks like a JSON file. Use "Import backup" for Lyft backups, or export a CSV from Lift Off.');
   }
 
   const rows = parseCSV(text);
@@ -262,17 +283,19 @@ export function parseLiftCsv(text, { unit = 'kg', dayFirst, preferDayFirst = tru
   if (cols.weight === undefined && cols.reps === undefined) missing.push('Weight or Reps');
   if (missing.length) {
     throw new CsvImportError(
-      `That CSV is missing the ${missing.join(', ')} column${missing.length > 1 ? 's' : ''}. Export your workout history from Lift Up as CSV and try again.`
+      `That CSV is missing the ${missing.join(', ')} column${missing.length > 1 ? 's' : ''}. Export your workout history from Lift Off as CSV and try again.`
     );
   }
 
+  const liftOff = isLiftOffHeader(keys);
   const cell = (row, field) => (cols[field] === undefined ? '' : row[cols[field]] ?? '');
   const body = rows.slice(1);
   const firstDay = dayFirst ?? guessDayFirst(body.map((r) => cell(r, 'date')), preferDayFirst);
-  const fallbackUnit = unit === 'lbs' ? 'lbs' : 'kg';
+  const fileUnit = weightUnit || (liftOff ? 'lbs' : unit === 'lbs' ? 'lbs' : 'kg');
 
   const skipped = { warmup: 0, noReps: 0, badDate: 0, noExercise: 0 };
-  const byDate = new Map();
+  /** One entry per workout: rows sharing a Date cell. */
+  const workouts = new Map();
   let row = 0;
 
   for (const r of body) {
@@ -285,7 +308,8 @@ export function parseLiftCsv(text, { unit = 'kg', dayFirst, preferDayFirst = tru
       skipped.noExercise += 1;
       continue;
     }
-    const date = parseDateKey(cell(r, 'date'), firstDay);
+    const rawDate = String(cell(r, 'date')).trim();
+    const date = parseDateKey(rawDate, firstDay);
     if (!date) {
       skipped.badDate += 1;
       continue;
@@ -301,41 +325,75 @@ export function parseLiftCsv(text, { unit = 'kg', dayFirst, preferDayFirst = tru
       continue;
     }
     const w = parseWeight(cell(r, 'weight'));
-    const rowUnit = w.unit || unitOf(cell(r, 'unit')) || weightUnit || fallbackUnit;
-    const set = { weight: w.value === null ? null : round4(toKg(w.value, rowUnit)), reps, spotted: false };
+    const rowUnit = w.unit || unitOf(cell(r, 'unit')) || fileUnit;
+    const set = { weight: w.value === null ? null : roundSetKg(toKg(w.value, rowUnit)), reps, spotted: false };
     const rir = parseIntish(cell(r, 'rir'));
     if (cols.rir !== undefined && cell(r, 'rir') !== '' && rir !== null && rir >= 0 && rir <= 5) set.rir = rir;
 
-    let session = byDate.get(date);
-    if (!session) {
-      session = { date, workoutName: '', exercises: new Map() };
-      byDate.set(date, session);
+    let wo = workouts.get(rawDate);
+    if (!wo) {
+      const t = Date.parse(rawDate.replace(' ', 'T'));
+      wo = { key: rawDate, date, time: Number.isNaN(t) ? null : t, row, workoutName: '', sets: [] };
+      workouts.set(rawDate, wo);
     }
-    if (!session.workoutName) session.workoutName = cleanName(cell(r, 'workout'));
-    const key = nameKey(name);
-    let ex = session.exercises.get(key);
-    if (!ex) {
-      ex = { name, sets: [] };
-      session.exercises.set(key, ex);
-    }
-    ex.sets.push({ order: parseIntish(cell(r, 'set')), row, set });
+    if (!wo.workoutName) wo.workoutName = cleanName(cell(r, 'workout'));
+    wo.sets.push({ key: nameKey(name), name, order: parseIntish(cell(r, 'set')), row, set });
   }
 
+  // Workouts per day, in the order they were done.
+  const byDate = new Map();
+  for (const wo of workouts.values()) {
+    if (!byDate.has(wo.date)) byDate.set(wo.date, []);
+    byDate.get(wo.date).push(wo);
+  }
+  const duplicates = { workouts: 0, sets: 0 };
+  const sigOf = (x) => `${x.key}|${x.set.weight}|${x.set.reps}`;
+  const contains = (big, small) => {
+    const left = new Map();
+    for (const x of big.sets) left.set(sigOf(x), (left.get(sigOf(x)) || 0) + 1);
+    return small.sets.every((x) => {
+      const n = left.get(sigOf(x)) || 0;
+      left.set(sigOf(x), n - 1);
+      return n > 0;
+    });
+  };
+
   let setCount = 0;
-  const sessions = [...byDate.values()]
-    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
-    .map((s) => ({
-      date: s.date,
-      workoutName: s.workoutName,
-      exercises: [...s.exercises.values()].map((ex) => {
-        // Order by set number when every row has a distinct one; otherwise keep file order.
-        const orders = ex.sets.map((x) => x.order);
-        const usable = orders.every((o) => o !== null) && new Set(orders).size === orders.length;
-        const sorted = usable ? ex.sets.slice().sort((a, b) => a.order - b.order || a.row - b.row) : ex.sets;
-        setCount += sorted.length;
-        return { name: ex.name, sets: sorted.map((x) => x.set) };
-      }),
-    }));
+  const sessions = [...byDate.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([date, list]) => {
+      let kept = list;
+      if (cols.duration !== undefined && list.length > 1) {
+        kept = [];
+        for (const wo of list.slice().sort((a, b) => b.sets.length - a.sets.length || a.row - b.row)) {
+          if (kept.some((k) => contains(k, wo))) {
+            duplicates.workouts += 1;
+            duplicates.sets += wo.sets.length;
+          } else kept.push(wo);
+        }
+      }
+      kept = kept.slice().sort((a, b) => (a.time !== null && b.time !== null ? a.time - b.time : 0) || a.row - b.row);
+
+      const exercises = new Map();
+      for (const wo of kept) {
+        // Within a workout: by set number when every row of an exercise has a distinct one.
+        const perEx = new Map();
+        for (const x of wo.sets) {
+          if (!perEx.has(x.key)) perEx.set(x.key, []);
+          perEx.get(x.key).push(x);
+        }
+        for (const [key, xs] of perEx) {
+          const orders = xs.map((x) => x.order);
+          const usable = orders.every((o) => o !== null) && new Set(orders).size === orders.length;
+          const sorted = usable ? xs.slice().sort((a, b) => a.order - b.order || a.row - b.row) : xs;
+          if (!exercises.has(key)) exercises.set(key, { name: xs[0].name, sets: [] });
+          exercises.get(key).sets.push(...sorted.map((x) => x.set));
+        }
+      }
+      const list2 = [...exercises.values()];
+      for (const ex of list2) setCount += ex.sets.length;
+      return { date, workoutName: kept.find((wo) => wo.workoutName)?.workoutName || '', exercises: list2 };
+    });
 
   const skippedTotal = Object.values(skipped).reduce((a, b) => a + b, 0);
   if (!sessions.length) {
@@ -345,7 +403,7 @@ export function parseLiftCsv(text, { unit = 'kg', dayFirst, preferDayFirst = tru
         : 'That CSV has no workout rows to import.'
     );
   }
-  return { sessions, setCount, skipped, skippedTotal };
+  return { sessions, setCount, skipped, skippedTotal, duplicates, source: liftOff ? 'liftoff' : 'csv' };
 }
 
 /* ------------------------------------------------------------------ */
@@ -353,63 +411,139 @@ export function parseLiftCsv(text, { unit = 'kg', dayFirst, preferDayFirst = tru
 /* ------------------------------------------------------------------ */
 
 const hasData = (s) => s && Number.isFinite(s.reps) && s.reps > 0;
+const setSig = (sets) => JSON.stringify((sets || []).filter(hasData).map((s) => [s.weight, s.reps, s.rir ?? null, !!s.spotted]));
 
-/** Lyft routine name for an imported workout: an existing routine's spelling when it matches. */
-function categoryFor(workoutName, workouts) {
-  const name = cleanName(workoutName).slice(0, 24);
-  if (!name || name.toLowerCase() === 'rest') return 'Imported';
-  return Object.keys(workouts || {}).find((c) => c.toLowerCase() === name.toLowerCase()) || name;
+/** Existing routine spelling for a name (any case), if there is one. */
+const routineNamed = (name, workouts) => Object.keys(workouts || {}).find((c) => c.toLowerCase() === String(name).toLowerCase());
+
+/** name key → { id, name } for every exercise Lyft knows, routines and history. */
+function exerciseIndex(state) {
+  const ids = new Map();
+  for (const ex of allExercises(state)) if (!ids.has(nameKey(ex.name))) ids.set(nameKey(ex.name), { id: ex.id, name: ex.name });
+  return ids;
+}
+
+/** The exercise a name links to, creating an id for one Lyft hasn't seen. */
+function linkExercise(ids, name, result) {
+  let link = ids.get(nameKey(name));
+  if (!link) {
+    link = { id: uid('ex'), name: cleanName(name) };
+    ids.set(nameKey(name), link);
+    result.exercisesCreated += 1;
+  }
+  return link;
 }
 
 /**
- * Adds imported sessions to `state` (mutates it) without touching what's already logged:
+ * Routine for an imported day: the routine scheduled that weekday when the day's
+ * exercises are mostly in it; otherwise the day type read from what was trained,
+ * spelled like an existing routine when one matches; 'Imported' when there's neither.
+ */
+function categoryFor(session, label, state) {
+  const scheduled = scheduledFor(state.split, state.rotations, session.date);
+  const routine = scheduled !== 'Rest' ? state.workouts?.[scheduled] : null;
+  if (routine?.length) {
+    const names = new Set(routine.map((e) => nameKey(e.name)));
+    const inRoutine = session.exercises.filter((e) => names.has(nameKey(e.name))).length;
+    if (inRoutine / session.exercises.length >= 0.5) return scheduled;
+  }
+  if (!label) return 'Imported';
+  return routineNamed(label, state.workouts) || label;
+}
+
+/**
+ * Adds imported sessions to `state` (mutates it):
  * - exercises are linked to existing ones by name (any case), otherwise get a new id
  *   (they then show up as history-only exercises, like ones deleted from a routine);
- * - a date with no log gets a new one; a date already logged gains the imported exercises
- *   it doesn't have. An exercise that already has sets that day is left alone, so
- *   importing the same file twice adds nothing the second time.
- * Returns { workouts, sets, duplicateSets, exercisesCreated }.
+ * - a date with no log gets a new one, filed under `categories[date]`;
+ * - a date already logged gains the imported exercises it doesn't have, and an exercise
+ *   it already has is replaced by the file's sets, so importing a corrected file fixes an
+ *   earlier import. Exercises the file doesn't mention that day are left alone, and a day
+ *   still filed as 'Imported' moves to its new category.
+ * Returns { workouts, sets, replacedSets, unchangedSets, exercisesCreated }: `sets` counts
+ * imported sets written, `replacedSets` logged sets they replaced, `unchangedSets` imported
+ * sets that were already logged exactly so.
  */
-export function mergeImportedSessions(state, sessions) {
+export function mergeImportedSessions(state, sessions, { ids = exerciseIndex(state), categories = {}, result: shared } = {}) {
   if (!state.logs) state.logs = {};
-  const ids = new Map();
-  for (const ex of allExercises(state)) if (!ids.has(nameKey(ex.name))) ids.set(nameKey(ex.name), { id: ex.id, name: ex.name });
+  const result = shared || { exercisesCreated: 0 };
+  Object.assign(result, { workouts: 0, sets: 0, replacedSets: 0, unchangedSets: 0 });
 
-  const result = { workouts: 0, sets: 0, duplicateSets: 0, exercisesCreated: 0 };
   for (const session of sessions) {
     const entries = session.exercises.map((ex) => {
-      let link = ids.get(nameKey(ex.name));
-      if (!link) {
-        link = { id: uid('ex'), name: ex.name };
-        ids.set(nameKey(ex.name), link);
-        result.exercisesCreated += 1;
-      }
+      const link = linkExercise(ids, ex.name, result);
       return { exerciseId: link.id, name: link.name, sets: ex.sets.map((s) => ({ ...s })) };
     });
+    const category = categories[session.date] || routineNamed(session.workoutName, state.workouts) || cleanName(session.workoutName).slice(0, 24) || 'Imported';
 
     const log = state.logs[session.date];
-    let added = 0;
+    let written = 0;
     if (!log) {
-      state.logs[session.date] = { category: categoryFor(session.workoutName, state.workouts), exercises: entries };
-      added = entries.reduce((n, e) => n + e.sets.length, 0);
+      state.logs[session.date] = { category, exercises: entries };
+      written = entries.reduce((n, e) => n + e.sets.length, 0);
     } else {
       for (const entry of entries) {
         const existing = log.exercises.find((e) => e.exerciseId === entry.exerciseId);
-        if (existing && (existing.sets || []).some(hasData)) {
-          result.duplicateSets += entry.sets.length;
-          continue;
+        if (!existing) {
+          log.exercises.push(entry);
+          written += entry.sets.length;
+        } else if (setSig(existing.sets) === setSig(entry.sets)) {
+          result.unchangedSets += entry.sets.length;
+        } else {
+          result.replacedSets += (existing.sets || []).filter(hasData).length;
+          existing.sets = entry.sets;
+          written += entry.sets.length;
         }
-        if (existing) existing.sets = entry.sets;
-        else log.exercises.push(entry);
-        added += entry.sets.length;
+      }
+      if (log.category === 'Imported' && category !== 'Imported' && log.category !== category) {
+        log.category = category;
+        if (!written) result.workouts += 1;
       }
     }
-    if (added) {
+    if (written) {
       result.workouts += 1;
-      result.sets += added;
+      result.sets += written;
     }
   }
   return result;
+}
+
+/** Writes an inferred split into My Split (mutates `state`), reusing exercise ids by name. */
+function applySplit(state, plan, ids, result) {
+  if (!state.workouts) state.workouts = {};
+  const names = {};
+  for (const [label, list] of Object.entries(plan.routines)) {
+    const name = routineNamed(label, state.workouts) || label;
+    names[label] = name;
+    state.workouts[name] = list.map((ex) => {
+      const link = linkExercise(ids, ex.name, result);
+      return { id: link.id, name: link.name, defaultSets: ex.defaultSets };
+    });
+  }
+  state.split = Object.fromEntries(Object.entries(plan.split).map(([day, v]) => [day, v === 'Rest' ? 'Rest' : names[v]]));
+  state.rotations = {};
+}
+
+/**
+ * The whole CSV import (mutates `state`). `split`:
+ *   'auto'    — set My Split from the file only when it was never set up (default);
+ *   'replace' — always set it from the file;
+ *   'keep'    — leave My Split as it is.
+ * My Split comes from the file's own workout names when it has them, otherwise from what
+ * was trained on each weekday (see splitInference.js).
+ * Returns mergeImportedSessions' counts plus { plan, splitApplied }.
+ */
+export function applyCsvImport(state, parsed, { split = 'auto' } = {}) {
+  const plan = inferSplit(parsed.sessions);
+  const ids = exerciseIndex(state);
+  const result = { exercisesCreated: 0 };
+  const splitApplied = Boolean(plan && (split === 'replace' || (split === 'auto' && splitIsUnset(state))));
+  if (splitApplied) applySplit(state, plan, ids, result);
+
+  const categories = {};
+  for (const s of parsed.sessions) categories[s.date] = categoryFor(s, plan?.labels.get(s.date) ?? sessionLabel(s), state);
+  mergeImportedSessions(state, parsed.sessions, { ids, categories, result });
+  return { ...result, plan, splitApplied };
 }
 
 /** Treats a file as CSV by its name or type. */

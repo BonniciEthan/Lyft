@@ -26,7 +26,7 @@ import { resumeReminder } from './lib/reminders.js';
 import { PrivacyPage } from './components/PrivacyPage.jsx';
 import { AgeGate } from './components/AgeGate.jsx';
 import { isAgeConfirmed } from './lib/privacy.js';
-import { mergeImportedSessions } from './lib/csvImport.js';
+import { applyCsvImport } from './lib/csvImport.js';
 
 const TAB_IDS = TABS.map((t) => t.id);
 
@@ -116,8 +116,9 @@ export default function App() {
 
   /**
    * Apply a mutation to a cloned draft of state and mark it dirty.
-   * Pass `{ undo: 'Set removed' }` to show a toast with an Undo button. Undo puts back
-   * the state from just before the change, as long as nothing else has changed since.
+   * Pass `{ undo: 'Set removed' }` to show a toast with an Undo button (or a function
+   * returning that text, called after `mutate`). Undo puts back the state from just
+   * before the change, as long as nothing else has changed since.
    */
   const update = useCallback(
     (mutate, opts) => {
@@ -132,7 +133,7 @@ export default function App() {
         return { state: fresh, hasUnsavedChanges: !IS_LOCAL };
       });
       if (!opts?.undo) return;
-      toast(opts.undo, 'success', {
+      toast(typeof opts.undo === 'function' ? opts.undo() : opts.undo, 'success', {
         label: 'Undo',
         run: () => {
           if (storeRef.current.state !== draft) {
@@ -253,11 +254,15 @@ export default function App() {
     toast('Backup restored');
   };
 
-  /** Lift Up CSV: adds the parsed sessions to history (with Undo). `preview` = counts from a dry run. */
-  const handleImportCsv = (parsed, preview) => {
-    const w = `${preview.workouts} workout${preview.workouts === 1 ? '' : 's'}`;
-    const sets = `${preview.sets} weight set${preview.sets === 1 ? '' : 's'}`;
-    update((draft) => mergeImportedSessions(draft, parsed.sessions), { undo: `Imported ${w} (${sets}) from CSV.` });
+  /** Lift Off CSV: adds the parsed sessions (and maybe the split) to the state, with Undo. */
+  const handleImportCsv = (parsed, { split }) => {
+    let r;
+    update(
+      (draft) => {
+        r = applyCsvImport(draft, parsed, { split });
+      },
+      { undo: () => `Imported ${r.workouts} workout${r.workouts === 1 ? '' : 's'} from CSV${r.splitApplied ? ' and set My Split' : ''}.` }
+    );
   };
 
   return (

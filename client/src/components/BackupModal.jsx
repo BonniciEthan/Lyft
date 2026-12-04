@@ -4,7 +4,8 @@ import { DownloadIcon, UploadIcon } from './Icons.jsx';
 import { BackupError, backupFileName, buildBackup, isEmptySummary, parseBackup, summarizeState } from '../lib/backup.js';
 import { getLastBackupAt, readFileText, saveBackupFile, setLastBackupAt } from '../lib/backupFile.js';
 import { readCache } from '../lib/openFoodFactsService.js';
-import { CsvImportError, isCsvFile, mergeImportedSessions, parseLiftCsv } from '../lib/csvImport.js';
+import { CsvImportError, applyCsvImport, isCsvFile, parseLiftCsv } from '../lib/csvImport.js';
+import { describeSplit, splitIsUnset } from '../lib/splitInference.js';
 import { normalizeProfile } from '../lib/lifterProfileStore.js';
 import { formatShortDate, todayKey, toKey, daysBetween } from '../lib/dates.js';
 import { IS_LOCAL } from '../edition.js';
@@ -86,32 +87,52 @@ export function BackupModal({ open, onClose, state, onImport, onImportCsv, askCo
     setError('');
     let parsed;
     let preview;
+    const unset = splitIsUnset(state);
     try {
       parsed = parseLiftCsv(await readFileText(file), { unit: normalizeProfile(state.profile).unit, preferDayFirst: localeDayFirst() });
-      // Dry run on a copy so the confirmation shows what will really be added.
-      preview = mergeImportedSessions(deepCopy(state), parsed.sessions);
+      // Dry run on a copy so the confirmation shows what will really change.
+      preview = applyCsvImport(deepCopy(state), parsed, { split: unset ? 'auto' : 'keep' });
     } catch (err) {
       setError(err instanceof CsvImportError ? err.message : 'Could not read that file. Make sure it is a CSV export.');
       return;
     }
-    if (!preview.sets) {
+    const splitText = preview.plan ? describeSplit(preview.plan.split) : '';
+    // Only offer the file's split when it differs from the one already set up.
+    const offerSplit = !unset && Boolean(splitText) && splitText !== describeSplit(state.split);
+    if (!preview.sets && !preview.workouts && !preview.splitApplied && !offerSplit) {
       setError(`Nothing new to import: all ${plural(parsed.setCount, 'set')} in that file are already logged.`);
       return;
     }
     onClose();
-    const notes = [];
-    if (preview.duplicateSets) notes.push(`${plural(preview.duplicateSets, 'set')} already logged will be left as they are.`);
-    if (parsed.skippedTotal) notes.push(`${plural(parsed.skippedTotal, 'row')} skipped (warm-ups, cardio, or missing reps or dates).`);
     const first = parsed.sessions[0].date;
     const last = parsed.sessions[parsed.sessions.length - 1].date;
+    const range = `${formatShortDate(first)}${first === last ? '' : ` to ${formatShortDate(last)}`}`;
+    const lines = [];
+    if (preview.sets) lines.push(`Add ${plural(preview.workouts, 'workout')} (${plural(preview.sets, 'weight set')}) from ${range}.`);
+    else lines.push(`Your workouts from ${range} are already up to date.`);
+    if (preview.replacedSets) lines.push(`${plural(preview.replacedSets, 'set')} logged on those days will be replaced by the file's sets.`);
+    if (preview.splitApplied && splitText) lines.push(`My Split will be set to: ${splitText}.`);
+    const notes = [];
+    if (parsed.duplicates.workouts) notes.push(`${plural(parsed.duplicates.workouts, 'duplicate workout')} left out.`);
+    if (parsed.skippedTotal) notes.push(`${plural(parsed.skippedTotal, 'row')} skipped (warm-ups, cardio, or missing reps or dates).`);
     const ok = await askConfirm({
       title: 'Import workouts?',
-      message: `Add ${plural(preview.workouts, 'workout')} (${plural(preview.sets, 'weight set')}) from ${formatShortDate(first)}${
-        first === last ? '' : ` to ${formatShortDate(last)}`
-      }.\n\nYour existing workouts are kept.${notes.length ? `\n\n${notes.join('\n')}` : ''}`,
+      message: `${lines.join('\n\n')}${notes.length ? `\n\n${notes.join('\n')}` : ''}`,
       confirmLabel: 'Import',
     });
-    if (ok) onImportCsv(parsed, preview);
+    if (!ok) return;
+
+    let split = unset ? 'auto' : 'keep';
+    if (offerSplit) {
+      const replace = await askConfirm({
+        title: 'Use the split from this file?',
+        message: `Your history shows: ${splitText}.\n\nReplace My Split with it? Routines that aren't part of it are kept.`,
+        confirmLabel: 'Replace my split',
+        cancelLabel: 'Keep mine',
+      });
+      if (replace) split = 'replace';
+    }
+    onImportCsv(parsed, { split });
   };
 
   const doImport = async (file) => {
@@ -185,9 +206,9 @@ export function BackupModal({ open, onClose, state, onImport, onImportCsv, askCo
 
         <div className="sheet-sub">Import from another app</div>
         <button type="button" className="btn btn-glass backup-btn" onClick={() => csvRef.current?.click()} disabled={busy}>
-          <UploadIcon width={18} height={18} /> Import Lift Up CSV…
+          <UploadIcon width={18} height={18} /> Import Lift Off CSV…
         </button>
-        <p className="field-hint backup-hint">Adds your logged weight sets to your history. Nothing already on this device is replaced.</p>
+        <p className="field-hint backup-hint">Adds your logged weight sets and your weekly split. Importing again updates the days in the file; everything else is kept.</p>
         <input
           ref={csvRef}
           type="file"
